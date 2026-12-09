@@ -164,15 +164,16 @@ enum CorrHistType {
 
 template<typename T, int D>
 struct CorrectionBundle {
-    StatsEntry<T, D, true> pawn[2];  // Indexed by queen exists
-    StatsEntry<T, D, true> minor;
+    StatsEntry<T, D, true> pawn[2];   // Indexed by queen exists
+    StatsEntry<T, D, true> minor[2];  // Indexed by rook exists
     StatsEntry<T, D, true> nonPawnWhite;
     StatsEntry<T, D, true> nonPawnBlack;
 
     void fill(T val) {
         pawn[0]      = val;
         pawn[1]      = val;
-        minor        = val;
+        minor[0]     = val;
+        minor[1]     = val;
         nonPawnWhite = val;
         nonPawnBlack = val;
     }
