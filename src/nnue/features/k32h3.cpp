@@ -104,17 +104,33 @@ IndexType K32H3::make_index(Color perspective, Square s, Piece pc, Square ksq) {
 
 // Get a list of indices for recently changed features
 
-void K32H3::append_changed_indices(
-  Color perspective, Square ksq, const DiffType& diff, IndexList& removed, IndexList& added) {
-    removed.push_back(make_index(perspective, diff.from, diff.pc, ksq));
+void K32H3::append_changed_indices(Color             perspective,
+                                   Square            ksq,
+                                   const DiffType&   diff,
+                                   IndexList&        removed,
+                                   IndexList&        added,
+                                   const WeightType* prefetchBase,
+                                   IndexType         prefetchStride) {
+    auto push_and_prefetch = [&](IndexList& list, Square sq, Piece pc) {
+        const IndexType idx = make_index(perspective, sq, pc, ksq);
+        if (prefetchBase)
+        {
+            const WeightType* row = prefetchBase + usize(idx) * prefetchStride;
+            prefetch(row);
+            prefetch(row + CacheLineSize);
+        }
+        list.push_back(idx);
+    };
+
+    push_and_prefetch(removed, diff.from, diff.pc);
     if (diff.to != SQ_NONE)
-        added.push_back(make_index(perspective, diff.to, diff.pc, ksq));
+        push_and_prefetch(added, diff.to, diff.pc);
 
     if (diff.remove_sq != SQ_NONE)
-        removed.push_back(make_index(perspective, diff.remove_sq, diff.remove_pc, ksq));
+        push_and_prefetch(removed, diff.remove_sq, diff.remove_pc);
 
     if (diff.add_sq != SQ_NONE)
-        added.push_back(make_index(perspective, diff.add_sq, diff.add_pc, ksq));
+        push_and_prefetch(added, diff.add_sq, diff.add_pc);
 }
 
 int K32H3::block(const Position& pos, Color perspective) {

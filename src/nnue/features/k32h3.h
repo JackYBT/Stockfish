@@ -126,8 +126,13 @@ class K32H3 {
     static IndexType make_index(Color perspective, Square s, Piece pc, Square ksq);
 
     // Get a list of indices for recently changed features
-    static void append_changed_indices(
-      Color perspective, Square ksq, const DiffType& diff, IndexList& removed, IndexList& added);
+    static void append_changed_indices(Color             perspective,
+                                       Square            ksq,
+                                       const DiffType&   diff,
+                                       IndexList&        removed,
+                                       IndexList&        added,
+                                       const WeightType* prefetchBase   = nullptr,
+                                       IndexType         prefetchStride = 0);
 
     // Returns whether the change stored in this DirtyPiece means that a full
     // accumulator refresh is required
