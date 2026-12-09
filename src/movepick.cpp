@@ -193,10 +193,7 @@ ExtMove* MovePicker::generate_and_score() {
 
     const MoveList<Type> ml(pos);  // move generation
 
-    [[maybe_unused]] const Bitboard threats =
-      Type == CAPTURES && ml.size() ? pos.threats_by(ALL_PIECES) : 0;
-
-    const auto* mainHist = Type != CAPTURES ? &(*mainHistory)[us] : nullptr;
+    const Bitboard threats = ml.size() ? pos.threats_by(ALL_PIECES) : 0;
     const auto* pawnHist = Type == QUIETS ? &sharedHistory->pawn_entry(pos) : nullptr;
     const auto* ch0      = Type != CAPTURES ? continuationHistory[0] : nullptr;
     const auto* ch1      = Type == QUIETS ? continuationHistory[1] : nullptr;
@@ -227,7 +224,7 @@ ExtMove* MovePicker::generate_and_score() {
             // Use a local accumulator to eliminate redundant stores to m.value
 
             // histories
-            int value = 2 * (*mainHist)[m.raw()];
+            int value = 2 * butterfly_entry(*mainHistory, us, m, threats);
             value += 2 * (*pawnHist)[pc][to];
             value += (*ch0)[pc][to];
             value += (*ch1)[pc][to];
@@ -255,7 +252,7 @@ ExtMove* MovePicker::generate_and_score() {
             if (pos.capture_stage(m))
                 m.value = PieceValue[capturedPiece] + (1 << 28);
             else
-                m.value = (*mainHist)[m.raw()] + (*ch0)[pc][to];
+                m.value = butterfly_entry(*mainHistory, us, m, threats) + (*ch0)[pc][to];
         }
     }
     return it;

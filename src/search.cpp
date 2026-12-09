@@ -303,6 +303,7 @@ bool Search::Worker::iterative_deepening() {
         (ss - i)->continuationHistory =
           &continuationHistory[0][0][NO_PIECE][0];  // Use as a sentinel
         (ss - i)->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
+        (ss - i)->mainEntry                     = nullptr;
         (ss - i)->staticEval                    = VALUE_NONE;
     }
 
@@ -336,8 +337,10 @@ bool Search::Worker::iterative_deepening() {
     lowPlyHistory.fill(105);
 
     for (Color c : {WHITE, BLACK})
-        for (int i = 0; i < UINT_16_HISTORY_SIZE; i++)
-            mainHistory[c][i] = mainHistory[c][i] * 720 / 1024;
+        for (int i = 0; i < FROM_TO_HISTORY_SIZE; i++)
+            for (int fa = 0; fa < 2; fa++)
+                for (int ta = 0; ta < 2; ta++)
+                    mainHistory[c][i][fa][ta] = mainHistory[c][i][fa][ta] * 720 / 1024;
 
     // Iterative deepening loop until requested to stop or the target depth is reached
     while (rootDepth + 1 < MAX_PLY && !threads.stop
@@ -711,7 +714,10 @@ void Search::Worker::do_move(
     prefetch(&(*(&ss - 5)->continuationCorrectionHistory)[pc][to]);
 
     if (capture)
+    {
         ss.captureEntry = &capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
+        ss.mainEntry    = nullptr;
+    }
 
     ++nodes;
 
@@ -728,6 +734,7 @@ void Search::Worker::do_null_move(Position& pos, Stack* const ss) {
     ss->currentMove                   = Move::null();
     ss->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
     ss->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
+    ss->mainEntry                     = nullptr;
 }
 
 void Search::Worker::undo_move(Position& pos, const Move move) {
@@ -1033,7 +1040,8 @@ Value Search::Worker::search(
     if (((ss - 1)->currentMove).is_ok() && !(ss - 1)->inCheck && !priorCapture)
     {
         int evalDiff = std::clamp(-int((ss - 1)->staticEval + ss->staticEval), -191, 177) + 60;
-        mainHistory[~us][((ss - 1)->currentMove).raw()] << evalDiff * 10;
+        if ((ss - 1)->mainEntry)
+            *(ss - 1)->mainEntry << evalDiff * 10;
         if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN
             && ((ss - 1)->currentMove).type_of() != PROMOTION)
             sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << evalDiff * 14;
@@ -1270,7 +1278,8 @@ moves_loop:  // When in check, search starts here
                 if (history < -4346 * depth)
                     continue;
 
-                history += 69 * mainHistory[us][move.raw()] / 32;
+                history +=
+                  69 * butterfly_entry(mainHistory, us, move, pos.threats_by(ALL_PIECES)) / 32;
 
                 // (*Scaler): Generally, lower divisors scale well
                 lmrDepth += history / lmr_divisor(depth);
@@ -1370,6 +1379,8 @@ moves_loop:  // When in check, search starts here
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
         // Step 17. Make the move
+        if (!capture)
+            ss->mainEntry = &butterfly_entry(mainHistory, us, move, pos.threats_by(ALL_PIECES));
         do_move(pos, move, givesCheck, capture, *ss);
 
         // Add extension to new depth
@@ -1410,7 +1421,7 @@ moves_loop:  // When in check, search starts here
                 ss->statScore =
                   (973 * int(PieceValue[pos.captured_piece()]) + 124 * *ss->captureEntry) / 128;
             else
-                ss->statScore = (2236 * mainHistory[us][move.raw()]
+                ss->statScore = (2236 * *ss->mainEntry
                                  + 1160 * (*contHist[0])[movedPiece][move.to_sq()]
                                  + 1082 * (*contHist[1])[movedPiece][move.to_sq()])
                               / 1024;
@@ -1662,7 +1673,8 @@ moves_loop:  // When in check, search starts here
         update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
                                       scaledBonus * 286 / 16384);
 
-        mainHistory[~us][((ss - 1)->currentMove).raw()] << scaledBonus * 212 / 32768;
+        if ((ss - 1)->mainEntry)
+            *(ss - 1)->mainEntry << scaledBonus * 212 / 32768;
 
         if (type_of(pos.piece_on(prevSq)) != PAWN && ((ss - 1)->currentMove).type_of() != PROMOTION)
             sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << scaledBonus * 329 / 8192;
@@ -1884,6 +1896,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         }
 
         // Step 7. Make and search the move
+        ss->mainEntry = nullptr;
         do_move(pos, move, givesCheck, capture, *ss);
 
         value = -qsearch<nodeType>(pos, ss + 1, -beta, -alpha);
@@ -2100,7 +2113,8 @@ void update_quiet_histories(
   const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus) {
 
     Color us = pos.side_to_move();
-    workerThread.mainHistory[us][move.raw()] << bonus;  // Untuned to prevent duplicate effort
+    butterfly_entry(workerThread.mainHistory, us, move, pos.threats_by(ALL_PIECES))
+      << bonus;  // Untuned to prevent duplicate effort
 
     if (ss->ply < LOW_PLY_HISTORY_SIZE)
         workerThread.lowPlyHistory[ss->ply][move.raw()] << bonus * 734 / 1024;
