@@ -956,6 +956,11 @@ Value Search::Worker::search(
 
                     if ((ttData.value >= beta) == (-ttDataNext.value >= beta))
                         return ttData.value;
+
+                    // Child TT disagrees with parent TT bound: discard stale parent TT value
+                    eval         = ss->staticEval;
+                    ttData.value = VALUE_NONE;
+                    ttWriter.penalize(1);
                 }
                 else
                     return ttData.value;
