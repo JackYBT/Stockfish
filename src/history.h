@@ -142,6 +142,10 @@ auto& capture_entry(History& history, const Position& pos, Move m, Bitboard thre
     return history[pos.moved_piece(m)][to][bool(threats & to)][type_of(pos.piece_on(to))];
 }
 
+// CaptureContHistory is addressed by [prevTo][movedPiece][to]
+using CaptureContEntry   = Stats<i16, 10692, PIECE_NB, SQUARE_NB>;
+using CaptureContHistory = Stats<i16, 10692, SQUARE_NB, PIECE_NB, SQUARE_NB>;
+
 // PieceToHistory is like ButterflyHistory but is addressed by a move's [piece][to]
 using PieceToHistory = AtomicStats<i16, 30000, PIECE_NB, SQUARE_NB>;
 

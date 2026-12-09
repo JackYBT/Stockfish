@@ -138,6 +138,7 @@ MovePicker::MovePicker(const Position&              p,
                        const ButterflyHistory*      mh,
                        const LowPlyHistory*         lph,
                        const CapturePieceToHistory* cph,
+                       const CaptureContEntry*      cce,
                        const PieceToHistory**       ch,
                        const SharedHistories*       sh,
                        int                          pl) :
@@ -145,6 +146,7 @@ MovePicker::MovePicker(const Position&              p,
     mainHistory(mh),
     lowPlyHistory(lph),
     captureHistory(cph),
+    captureContEntry(cce),
     continuationHistory(ch),
     sharedHistory(sh),
     ttMove(ttm),
@@ -158,9 +160,14 @@ MovePicker::MovePicker(const Position&              p,
 
 // MovePicker constructor for ProbCut: we generate captures with Static Exchange
 // Evaluation (SEE) greater than or equal to the given threshold.
-MovePicker::MovePicker(const Position& p, Move ttm, int th, const CapturePieceToHistory* cph) :
+MovePicker::MovePicker(const Position&              p,
+                       Move                         ttm,
+                       int                          th,
+                       const CapturePieceToHistory* cph,
+                       const CaptureContEntry*      cce) :
     pos(p),
     captureHistory(cph),
+    captureContEntry(cce),
     ttMove(ttm),
     threshold(th) {
 
@@ -219,8 +226,9 @@ ExtMove* MovePicker::generate_and_score() {
         const Piece     capturedPiece = pos.piece_on(to);
 
         if constexpr (Type == CAPTURES)
-            m.value =
-              capture_entry(*captureHistory, pos, move, threats) + 7 * PieceValue[capturedPiece];
+            m.value = capture_entry(*captureHistory, pos, move, threats)
+                    + (captureContEntry ? (*captureContEntry)[pc][to] / 2 : 0)
+                    + 7 * PieceValue[capturedPiece];
 
         else if constexpr (Type == QUIETS)
         {

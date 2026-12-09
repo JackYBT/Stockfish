@@ -709,6 +709,7 @@ void Search::Worker::do_move(
     prefetch(&(*(&ss - 1)->continuationCorrectionHistory)[pc][to]);
     prefetch(&(*(&ss - 3)->continuationCorrectionHistory)[pc][to]);
     prefetch(&(*(&ss - 5)->continuationCorrectionHistory)[pc][to]);
+    prefetch(&captureContHistory[to]);
 
     if (capture)
         ss.captureEntry = &capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
@@ -742,6 +743,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 void Search::Worker::clear() {
     mainHistory.fill(-5);
     captureHistory.fill(-731);
+    captureContHistory.fill(0);
 
     // Each thread clears its part of the dynamically-sized shared histories.
     // The constant-size continuation history is initialized by thread 0 of each NUMA node.
@@ -858,6 +860,10 @@ Value Search::Worker::search(
     (ss + 1)->priorNMPFailHigh = 0;
 
     const auto correctionValue = correction_value(*this, pos, ss);
+
+    // Capture continuation history row for the previous move's destination square
+    const CaptureContEntry* captContEntry =
+      prevSq != SQ_NONE ? &captureContHistory[prevSq] : nullptr;
 
     // Step 4. Transposition table lookup
     excludedMove                   = ss->excludedMove;
@@ -1127,7 +1133,8 @@ Value Search::Worker::search(
     {
         assert(probCutBeta < VALUE_INFINITE && probCutBeta > beta);
 
-        MovePicker mp(pos, ttData.move, probCutBeta - ss->staticEval, &captureHistory);
+        MovePicker mp(pos, ttData.move, probCutBeta - ss->staticEval, &captureHistory,
+                      captContEntry);
         Depth      probCutDepth = depth - (improving ? 5 : 3);
 
         while ((move = mp.next_move()) != Move::none())
@@ -1176,8 +1183,8 @@ moves_loop:  // When in check, search starts here
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
 
 
-    MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
-                  &sharedHistory, ss->ply);
+    MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory,
+                  captContEntry, contHist, &sharedHistory, ss->ply);
 
     value = bestValue;
 
@@ -1239,8 +1246,11 @@ moves_loop:  // When in check, search starts here
             if (capture || givesCheck)
             {
                 const Piece capturedPiece = pos.piece_on(move.to_sq());
-                const int   captHist =
-                  capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES));
+                const int   captCont =
+                  (capture && captContEntry) ? int((*captContEntry)[movedPiece][move.to_sq()]) : 0;
+                const int captHist =
+                  capture_entry(captureHistory, pos, move, pos.threats_by(ALL_PIECES))
+                  + captCont / 2;
 
                 // Futility pruning for captures
                 if (!givesCheck && lmrDepth < 8)
@@ -1407,8 +1417,13 @@ moves_loop:  // When in check, search starts here
                 r -= 1909;
 
             if (capture)
-                ss->statScore =
-                  (973 * int(PieceValue[pos.captured_piece()]) + 124 * *ss->captureEntry) / 128;
+            {
+                const int captCont =
+                  captContEntry ? int((*captContEntry)[movedPiece][move.to_sq()]) : 0;
+                ss->statScore = (973 * int(PieceValue[pos.captured_piece()])
+                                 + 124 * (*ss->captureEntry + captCont / 2))
+                              / 128;
+            }
             else
                 ss->statScore = (2236 * mainHistory[us][move.raw()]
                                  + 1160 * (*contHist[0])[movedPiece][move.to_sq()]
@@ -1830,11 +1845,17 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     Square prevSq = ((ss - 1)->currentMove).is_ok() ? ((ss - 1)->currentMove).to_sq() : SQ_NONE;
 
+    // Capture continuation history row for the previous move's destination square
+    const CaptureContEntry* captContEntry =
+      prevSq != SQ_NONE ? &captureContHistory[prevSq] : nullptr;
+
     // Initialize a MovePicker object for the current position, and prepare
     // to search the moves. We presently use two stages of move generator in
     // quiescence search: captures, or evasions only when in check.
     MovePicker mp(pos, ttData.move, DEPTH_QS, &mainHistory, &lowPlyHistory, &captureHistory,
-                  contHist, &sharedHistory, ss->ply);
+                  captContEntry, contHist, &sharedHistory, ss->ply);
+
+    SearchedList qCapturesSearched;
 
     // Step 5. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -1910,6 +1931,9 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
                     break;  // Fail high
             }
         }
+
+        if (capture && move != bestMove && qCapturesSearched.size() < SEARCHEDLIST_CAPACITY)
+            qCapturesSearched.push_back(move);
     }
 
     // Step 9. Check for mate and stalemate
@@ -1929,6 +1953,29 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             && !pos.non_pawn_material(us) && type_of(pos.captured_piece()) >= KNIGHT
             && !MoveList<ALL>(pos).size())
             bestValue = VALUE_DRAW;
+    }
+
+    if (bestMove.is_ok() && bestValue >= beta && pos.capture_stage(bestMove))
+    {
+        const Bitboard  threats = pos.threats_by(ALL_PIECES);
+        const Piece     movedPc = pos.moved_piece(bestMove);
+        const Square    toSq    = bestMove.to_sq();
+        const PieceType captPt  = type_of(pos.piece_on(toSq));
+
+        captureHistory[movedPc][toSq][bool(threats & toSq)][captPt] << 320;
+        if (prevSq != SQ_NONE)
+            captureContHistory[prevSq][movedPc][toSq] << 320;
+
+        for (const Move m : qCapturesSearched)
+        {
+            const Piece     mPc   = pos.moved_piece(m);
+            const Square    mTo   = m.to_sq();
+            const PieceType mCapt = type_of(pos.piece_on(mTo));
+
+            captureHistory[mPc][mTo][bool(threats & mTo)][mCapt] << -240;
+            if (prevSq != SQ_NONE)
+                captureContHistory[prevSq][mPc][mTo] << -240;
+        }
     }
 
     if (!is_decisive(bestValue) && bestValue > beta)
@@ -2053,6 +2100,9 @@ void update_all_stats(const Position& pos,
     {
         // Increase stats for the best move in case it was a capture move
         capture_entry(captureHistory, pos, bestMove, threats) << bonus * 1423 / 1024;
+        if (prevSq != SQ_NONE)
+            workerThread.captureContHistory[prevSq][pos.moved_piece(bestMove)][bestMove.to_sq()]
+              << bonus;
     }
 
     // Extra penalty for a quiet early move that was not a TT move in
@@ -2062,7 +2112,11 @@ void update_all_stats(const Position& pos,
 
     // Decrease stats for all non-best capture moves
     for (const Move move : capturesSearched)
+    {
         capture_entry(captureHistory, pos, move, threats) << -malus * 1380 / 1024;
+        if (prevSq != SQ_NONE)
+            workerThread.captureContHistory[prevSq][pos.moved_piece(move)][move.to_sq()] << -malus;
+    }
 }
 
 
