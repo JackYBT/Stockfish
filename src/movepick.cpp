@@ -21,6 +21,10 @@
 #include <cassert>
 #include <limits>
 
+#if defined(USE_AVX2)
+    #include <immintrin.h>
+#endif
+
 #include "bitboard.h"
 #include "misc.h"
 #include "position.h"
@@ -86,11 +90,101 @@ struct MoveSorter {
         write(8, _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31));
     }
 };
+#elif defined(USE_AVX2)
+// Sorts up to 16 moves.
+struct MoveSorter {
+    static constexpr int MAX_ELEMENTS = 16;
+
+    // Set the uninitialized move values to INT_MIN, so that they sort less than any other move
+    __m256i sortedValues0 = _mm256_set1_epi32(std::numeric_limits<int>::min());
+    __m256i sortedValues1 = _mm256_set1_epi32(std::numeric_limits<int>::min());
+    __m256i sortedMoves0  = _mm256_setzero_si256();
+    __m256i sortedMoves1  = _mm256_setzero_si256();
+
+    void insert(const ExtMove& m) {
+        assert(m.value > std::numeric_limits<int>::min());
+
+        const __m256i value = _mm256_set1_epi32(m.value);
+        const __m256i move  = _mm256_set1_epi32(m.raw());
+        const __m256i shift = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+
+        // Update high half [8..15] first while old [0..7] is still intact (minimizes live YMM regs).
+        const __m256i below1   = _mm256_cmpgt_epi32(value, sortedValues1);
+        const __m256i predVal1 = _mm256_alignr_epi8(
+          sortedValues1, _mm256_permute2x128_si256(sortedValues0, sortedValues1, 0x21), 12);
+        const __m256i predMov1 = _mm256_alignr_epi8(
+          sortedMoves1, _mm256_permute2x128_si256(sortedMoves0, sortedMoves1, 0x21), 12);
+        const __m256i belowPrev1 = _mm256_cmpgt_epi32(value, predVal1);
+
+        sortedValues1 =
+          _mm256_blendv_epi8(sortedValues1, _mm256_min_epi32(value, predVal1), below1);
+        sortedMoves1 =
+          _mm256_blendv_epi8(_mm256_blendv_epi8(sortedMoves1, move, below1), predMov1, belowPrev1);
+
+        // Now update low half [0..7].
+        const __m256i below0 = _mm256_cmpgt_epi32(value, sortedValues0);
+        const __m256i predVal0 =
+          _mm256_blend_epi32(_mm256_permutevar8x32_epi32(sortedValues0, shift), value, 0x01);
+        const __m256i predMov0   = _mm256_permutevar8x32_epi32(sortedMoves0, shift);
+        const __m256i belowPrev0 = _mm256_cmpgt_epi32(value, predVal0);
+
+        sortedValues0 =
+          _mm256_blendv_epi8(sortedValues0, _mm256_min_epi32(value, predVal0), below0);
+        sortedMoves0 =
+          _mm256_blendv_epi8(_mm256_blendv_epi8(sortedMoves0, move, below0), predMov0, belowPrev0);
+    }
+
+    static void store_partial4(ExtMove* dst, __m256i v, isize n) {
+        if (n >= 4)
+        {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), v);
+            return;
+        }
+        __m128i lo = _mm256_castsi256_si128(v);
+        if (n >= 2)
+        {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), lo);
+            dst += 2;
+            lo = _mm256_extracti128_si256(v, 1);
+            n -= 2;
+        }
+        if (n >= 1)
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), lo);
+    }
+
+    static void write_chunk8(ExtMove* dst, __m256i movesVec, __m256i valuesVec, isize n) {
+        if (n <= 0)
+            return;
+        const __m256i lo   = _mm256_unpacklo_epi32(movesVec, valuesVec);
+        const __m256i hi   = _mm256_unpackhi_epi32(movesVec, valuesVec);
+        const __m256i out0 = _mm256_permute2x128_si256(lo, hi, 0x20);
+        store_partial4(dst, out0, n);
+        if (n > 4)
+        {
+            const __m256i out1 = _mm256_permute2x128_si256(lo, hi, 0x31);
+            store_partial4(dst + 4, out1, n - 4);
+        }
+    }
+
+    void write_sorted(ExtMove* moves, isize count) const {
+        static_assert(sizeof(ExtMove) == 8);
+        assert(count <= MAX_ELEMENTS);
+
+        write_chunk8(moves, sortedMoves0, sortedValues0, count);
+        if (count > 8)
+            write_chunk8(moves + 8, sortedMoves1, sortedValues1, count - 8);
+    }
+};
 #endif
 
 
 // Sort moves in descending order up to and including a given limit.
 // The order of moves smaller than the limit is left unspecified.
+// Keep out-of-line on AVX2 so MovePicker::next_move() does not incur 32-byte
+// stack realignment or YMM spills/vzeroupper on the TT/select fast paths.
+#if defined(USE_AVX2) && !defined(USE_AVX512) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((noinline))
+#endif
 void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
 
     if (end - begin <= 1)
@@ -98,12 +192,13 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
 
     ExtMove *sortedEnd = begin, *p = begin;
 
-#ifdef USE_AVX512
+#if defined(USE_AVX512) || defined(USE_AVX2)
     MoveSorter sorter;
     for (; p < end; ++p)
         if (p->value >= limit)
         {
-            if (sortedEnd - begin >= MoveSorter::MAX_ELEMENTS)  // sorter full
+            if (sortedEnd - begin >= MoveSorter::MAX_ELEMENTS
+                || p->value == std::numeric_limits<int>::min())  // sorter full or INT_MIN sentinel
                 break;
 
             sorter.insert(*p);
