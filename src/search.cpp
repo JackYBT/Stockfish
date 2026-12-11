@@ -630,6 +630,14 @@ bool Search::Worker::iterative_deepening() {
             double totalTime = mainThread->tm.optimum() * fallingEval * reduction
                              * bestMoveInstability * highBestMoveEffort;
 
+            // Use more time when the score has moved away from its average over
+            // the previous iterations, and slightly less when it is stable
+            if (rootMoves[0].averageScore != -VALUE_INFINITE)
+            {
+                int scoreGap = std::abs(int(rootMoves[0].score) - int(rootMoves[0].averageScore));
+                totalTime *= std::clamp(0.94 + 0.0040 * scoreGap, 0.94, 1.38);
+            }
+
             if (rootMoves.size() == 1)
                 // Cap used time to 0.5s for a better viewer experience
                 totalTime = std::min(500.0 * std::max(limits.npmsec, TimePoint(1)), totalTime);
