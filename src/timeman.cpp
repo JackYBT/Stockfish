@@ -49,7 +49,8 @@ void TimeManagement::init(Search::LimitsType& limits,
                           Color               us,
                           int                 ply,
                           const OptionsMap&   options,
-                          double&             originalTimeAdjust) {
+                          double&             originalTimeAdjust,
+                          int                 nonPawnMaterial) {
     TimePoint npmsec = TimePoint(options["nodestime"]);
 
     // If we have no time, we don't need to fully initialize TM.
@@ -120,7 +121,7 @@ void TimeManagement::init(Search::LimitsType& limits,
     {
         // Extra time according to timeLeft
         if (originalTimeAdjust < 0)
-            originalTimeAdjust = 0.3272 * std::log10(timeLeft) - 0.4141;
+            originalTimeAdjust = std::max(0.50, 0.420 * std::log10(timeLeft) - 0.795);
 
         // Calculate time constants based on current time left.
         double logTimeInSec = std::log10(scaledTime / 1000.0);
@@ -139,6 +140,18 @@ void TimeManagement::init(Search::LimitsType& limits,
     {
         optScale = std::min((0.88 + ply / 116.4) / mtg, 0.88 * limits.time[us] / timeLeft);
         maxScale = 1.3 + 0.11 * mtg;
+    }
+
+    // Reallocate time toward complex middlegames and away from sparse endgames
+    // and early high-material opening plies.
+    if (nonPawnMaterial >= 0)
+    {
+        if (nonPawnMaterial >= 3000 && nonPawnMaterial <= 6800)
+            optScale *= 1.09;
+        else if (nonPawnMaterial < 1800)
+            optScale *= 0.86;
+        else if (nonPawnMaterial > 6800 && ply < 22)
+            optScale *= 0.94;
     }
 
     // Decrease time usage if behind in time.

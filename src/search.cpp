@@ -208,7 +208,7 @@ void Search::Worker::start_searching() {
     }
 
     main_manager()->tm.init(limits, rootPos.side_to_move(), rootPos.game_ply(), options,
-                            main_manager()->originalTimeAdjust);
+                            main_manager()->originalTimeAdjust, int(rootPos.non_pawn_material()));
     tt.new_search();
     main_manager()->updates.onStart();
 
@@ -332,6 +332,14 @@ bool Search::Worker::iterative_deepening() {
     int  searchAgainCounter = 0;
     u64  totalEffort        = 0;
     bool uciPvSent          = false;
+
+    const Value rootStaticEval = (mainThread && limits.use_time_management() && !rootPos.checkers())
+                                 ? evaluate(rootPos)
+                                 : VALUE_NONE;
+
+    Move rsingMove      = Move::none();
+    int  rsingDepthDone = 0;
+    bool rsing150       = false;
 
     lowPlyHistory.fill(105);
 
@@ -630,6 +638,45 @@ bool Search::Worker::iterative_deepening() {
             double totalTime = mainThread->tm.optimum() * fallingEval * reduction
                              * bestMoveInstability * highBestMoveEffort;
 
+            // Root singularity time cut: run a cheap excluded-root probe at half depth
+            // to detect proven only-moves (margin > 150 cp) and trim allocated time.
+            if (multiPV == 1 && rootMoves.size() >= 2 && limits.searchmoves.empty()
+                && !is_decisive(rootMoves[0].score) && rootDepth >= 12)
+            {
+                if (rsingMove != rootMoves[0].pv[0])
+                    rsing150 = false;
+
+                auto curEl = elapsed();
+                bool safeClock =
+                  mainThread->tm.maximum() >= 100 && curEl < mainThread->tm.maximum() * 0.65;
+                bool wantProbe =
+                  safeClock
+                  && ((rsingMove != rootMoves[0].pv[0]
+                       && (curEl >= totalTime * 0.15 || rootDepth >= 14))
+                      || (rootDepth >= 16 && rsingDepthDone < 16 && curEl >= totalTime * 0.15));
+                if (wantProbe)
+                {
+                    rsingMove      = rootMoves[0].pv[0];
+                    rsingDepthDone = int(rootDepth);
+                    rsing150       = false;
+
+                    Value sb =
+                      std::clamp(int(rootMoves[0].score) - 150, int(VALUE_TB_LOSS_IN_MAX_PLY) + 1,
+                                 int(VALUE_TB_WIN_IN_MAX_PLY) - 1);
+                    ss->excludedMove = rootMoves[0].pv[0];
+                    ss->staticEval   = rootPos.checkers() ? VALUE_NONE : rootStaticEval;
+                    ss->ttPv         = true;
+                    Value v =
+                      search<NonPV>(rootPos, ss, sb - 1, sb, std::max(4, rootDepth / 2), false);
+                    ss->excludedMove = Move::none();
+                    ss->staticEval   = VALUE_NONE;
+                    ss->ttPv         = false;
+                    rsing150         = !threads.stop && (v < sb);
+                }
+                if (!threads.stop && rsing150)
+                    totalTime *= 0.58;
+            }
+
             if (rootMoves.size() == 1)
                 // Cap used time to 0.5s for a better viewer experience
                 totalTime = std::min(500.0 * std::max(limits.npmsec, TimePoint(1)), totalTime);
@@ -638,7 +685,7 @@ bool Search::Worker::iterative_deepening() {
 
             // Stop the search if we have exceeded totalTime or maximum time,
             // or if we know that there are no better moves in the analysed line(s).
-            if (elapsedTime > std::min(totalTime, double(mainThread->tm.maximum()))
+            if (threads.stop || elapsedTime > std::min(totalTime, double(mainThread->tm.maximum()))
                 || rootMoves[multiPV - 1].score >= mate_in(3) || rootMoves[0].score == mated_in(2))
             {
                 // If we are allowed to ponder do not stop the search now but

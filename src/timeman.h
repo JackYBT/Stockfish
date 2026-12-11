@@ -41,7 +41,8 @@ class TimeManagement {
               Color               us,
               int                 ply,
               const OptionsMap&   options,
-              double&             originalTimeAdjust);
+              double&             originalTimeAdjust,
+              int                 nonPawnMaterial = -1);
 
     TimePoint optimum() const;
     TimePoint maximum() const;
