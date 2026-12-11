@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <limits>
 #include <type_traits>  // IWYU pragma: keep
+#include <vector>
 
 #include "memory.h"
 #include "misc.h"
@@ -40,6 +41,7 @@ constexpr int UINT_16_HISTORY_SIZE     = std::numeric_limits<u16>::max() + 1;
 constexpr int CORRHIST_BASE_SIZE       = 2 * UINT_16_HISTORY_SIZE;
 constexpr int CORRECTION_HISTORY_LIMIT = 1024;
 constexpr int LOW_PLY_HISTORY_SIZE     = 5;
+constexpr int CONTHIST_GROUP_SIZE      = 2;
 
 static_assert((PAWN_HISTORY_BASE_SIZE & (PAWN_HISTORY_BASE_SIZE - 1)) == 0,
               "PAWN_HISTORY_BASE_SIZE has to be a power of 2");
@@ -211,17 +213,27 @@ struct ContinuationHistoryBlock {
 // cross-node data transfer, histories are shared only between threads
 // on a given NUMA node. The passed size must be a power of two to make
 // the indexing more efficient.
+//
+// The continuation history is shared within groups of CONTHIST_GROUP_SIZE
+// threads rather than by the whole node: a group pools what its threads
+// learn, while different groups keep ordering moves differently, and fewer
+// threads write to the same cache lines.
 struct SharedHistories {
     SharedHistories(usize threadCount) :
         correctionHistory(threadCount),
-        continuationHistoryBlock(make_unique_large_page<ContinuationHistoryBlock>()),
         pawnHistory(threadCount) {
         assert((threadCount & (threadCount - 1)) == 0 && threadCount != 0);
         sizeMinus1         = correctionHistory.get_size() - 1;
         pawnHistSizeMinus1 = pawnHistory.get_size() - 1;
+
+        for (usize i = 0; i < threadCount; i += CONTHIST_GROUP_SIZE)
+            continuationHistoryBlocks.push_back(make_unique_large_page<ContinuationHistoryBlock>());
     }
 
-    auto& continuationHistory() { return continuationHistoryBlock->table; }
+    // The table of the group which the thread with this index on the node belongs to
+    auto& continuationHistory(usize threadIdx) {
+        return continuationHistoryBlocks[threadIdx / CONTHIST_GROUP_SIZE]->table;
+    }
 
     usize get_size() const { return sizeMinus1 + 1; }
 
@@ -255,9 +267,9 @@ struct SharedHistories {
         return correctionHistory[pos.non_pawn_key(c) & sizeMinus1];
     }
 
-    UnifiedCorrectionHistory               correctionHistory;
-    LargePagePtr<ContinuationHistoryBlock> continuationHistoryBlock;
-    PawnHistory                            pawnHistory;
+    UnifiedCorrectionHistory                            correctionHistory;
+    std::vector<LargePagePtr<ContinuationHistoryBlock>> continuationHistoryBlocks;
+    PawnHistory                                         pawnHistory;
 
 
    private:
