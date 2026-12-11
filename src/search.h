@@ -382,7 +382,8 @@ class Worker {
     Position  rootPos;
     RootMoves rootMoves;
     Depth     rootDepth;
-    bool      seekMate = false;
+    Depth     previousSearchDepth = 0;
+    bool      seekMate            = false;
 
     PVMoves lastIterationIdxPV;
 

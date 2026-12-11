@@ -339,11 +339,20 @@ bool Search::Worker::iterative_deepening() {
         for (int i = 0; i < UINT_16_HISTORY_SIZE; i++)
             mainHistory[c][i] = mainHistory[c][i] * 720 / 1024;
 
+    Depth reachedDepth = 0;
+
     // Iterative deepening loop until requested to stop or the target depth is reached
     while (rootDepth + 1 < MAX_PLY && !threads.stop
            && !(limits.depth && mainThread && rootDepth >= limits.depth))
     {
         rootDepth++;
+        // While the next depth is still well below the depth reached by this thread's
+        // previous search of the game, the transposition table already holds that tree:
+        // skip every other one of these catch-up iterations.
+        if ((rootDepth & 1) && rootDepth > 6 && rootDepth + 1 <= previousSearchDepth - 2
+            && rootDepth + 1 < MAX_PLY
+            && !(limits.depth && mainThread && rootDepth >= limits.depth))
+            rootDepth++;
 
         // Do not tune these values. They are not intended for playing strength.
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
@@ -583,6 +592,9 @@ bool Search::Worker::iterative_deepening() {
                 rootMoves[0].inexactLower = true;
         }
 
+        if (!threads.stop)
+            reachedDepth = rootDepth - 3 * (searchAgainCounter + 1) / 4;
+
         // Have we found a "mate in x" after a completed iteration?
         if (limits.mate && !threads.stop && is_mate_or_mated(rootMoves[0].score)
             && VALUE_MATE - std::abs(rootMoves[0].score) <= 2 * limits.mate)
@@ -655,6 +667,8 @@ bool Search::Worker::iterative_deepening() {
         mainThread->iterValue[iterIdx] = rootMoves[0].score;
         iterIdx                        = (iterIdx + 1) & 3;
     }
+
+    previousSearchDepth = reachedDepth;
 
     if (!mainThread)
         return false;
@@ -740,6 +754,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    previousSearchDepth = 0;
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
